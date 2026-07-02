@@ -108,7 +108,10 @@ class StepExecutor:
 
     def _run_git(self, *args) -> subprocess.CompletedProcess:
         cmd = ["git"] + list(args)
-        return subprocess.run(cmd, cwd=self._root, capture_output=True, text=True)
+        return subprocess.run(
+            cmd, cwd=self._root, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
 
     def _checkout_branch(self):
         branch = f"feat-{self._phase_name}"
@@ -178,11 +181,11 @@ class StepExecutor:
         sections = []
         claude_md = ROOT / "CLAUDE.md"
         if claude_md.exists():
-            sections.append(f"## 프로젝트 규칙 (CLAUDE.md)\n\n{claude_md.read_text()}")
+            sections.append(f"## 프로젝트 규칙 (CLAUDE.md)\n\n{claude_md.read_text(encoding='utf-8')}")
         docs_dir = ROOT / "docs"
         if docs_dir.is_dir():
             for doc in sorted(docs_dir.glob("*.md")):
-                sections.append(f"## {doc.stem}\n\n{doc.read_text()}")
+                sections.append(f"## {doc.stem}\n\n{doc.read_text(encoding='utf-8')}")
         return "\n\n---\n\n".join(sections) if sections else ""
 
     @staticmethod
@@ -234,10 +237,14 @@ class StepExecutor:
             print(f"  ERROR: {step_file} not found")
             sys.exit(1)
 
-        prompt = preamble + step_file.read_text()
+        prompt = preamble + step_file.read_text(encoding="utf-8")
+        # 프롬프트는 stdin(input=)으로 전달한다. 명령행 인자로 넘기면 누적 컨텍스트가
+        # 커질수록 Windows 명령행 길이 한계(~32,767자)를 넘겨 기동 자체가 실패한다(WinError 206).
         result = subprocess.run(
-            ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json", prompt],
-            cwd=self._root, capture_output=True, text=True, timeout=1800,
+            ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json"],
+            input=prompt,
+            cwd=self._root, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=1800,
         )
 
         if result.returncode != 0:
@@ -251,7 +258,7 @@ class StepExecutor:
             "stdout": result.stdout, "stderr": result.stderr,
         }
         out_path = self._phase_dir / f"step{step_num}-output.json"
-        with open(out_path, "w") as f:
+        with open(out_path, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
 
         return output
@@ -404,11 +411,115 @@ class StepExecutor:
         print(f"{'='*60}")
 
 
+STATUS_ICON = {"completed": "✓", "pending": "●", "error": "✗", "blocked": "⏸"}
+
+
+def build_status_report(root: Path) -> str:
+    """모든 phase/step 현황을 한 화면으로 렌더한다 (순수 조회 — 파일/깃 변경 없음).
+
+    phases/index.json(순서) + 각 phases/*/index.json(step 상세)을 읽어 트리로 출력한다.
+    개별 task 를 열어보지 않고 전체 진척을 한눈에 보기 위한 것.
+    주의: status=="completed" 는 'step 실행 완료'이지 '런타임 배선/통합'을 보장하지 않는다.
+    """
+    phases_dir = root / "phases"
+    top_file = phases_dir / "index.json"
+    lines = [
+        "=" * 60,
+        "  Harness — 전체 현황 (all phases)",
+        "=" * 60,
+        "  범례: ✓ completed  ● pending  ✗ error  ⏸ blocked",
+        "",
+    ]
+
+    ordered, seen = [], set()
+    if top_file.exists():
+        try:
+            top = json.loads(top_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            top = {}
+        for ph in top.get("phases", []):
+            d = ph.get("dir")
+            if d and d not in seen:
+                ordered.append(d)
+                seen.add(d)
+    if phases_dir.is_dir():
+        for child in sorted(phases_dir.iterdir()):
+            if child.is_dir() and child.name not in seen:
+                ordered.append(child.name)
+                seen.add(child.name)
+
+    if not ordered:
+        lines.append("  (phases 없음)")
+        lines.append("=" * 60)
+        return "\n".join(lines)
+
+    ph_done = st_done = st_total = st_err = st_blocked = 0
+    for dir_name in ordered:
+        idx_file = phases_dir / dir_name / "index.json"
+        if not idx_file.exists():
+            lines.append(f"  [?] {dir_name}  (index.json 없음)")
+            continue
+        try:
+            idx = json.loads(idx_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as e:
+            lines.append(f"  [?] {dir_name}  (index.json 파싱 실패: {e})")
+            continue
+        steps = idx.get("steps", [])
+        done = sum(1 for s in steps if s.get("status") == "completed")
+        total = len(steps)
+        if total and done == total:
+            icon = "✓"
+            ph_done += 1
+        elif any(s.get("status") == "error" for s in steps):
+            icon = "✗"
+        elif any(s.get("status") == "blocked" for s in steps):
+            icon = "⏸"
+        else:
+            icon = "●"
+        lines.append(f"  [{icon}] {dir_name}  ({done}/{total})")
+        for s in steps:
+            st_total += 1
+            status = s.get("status", "pending")
+            if status == "completed":
+                st_done += 1
+            elif status == "error":
+                st_err += 1
+            elif status == "blocked":
+                st_blocked += 1
+            note = s.get("summary") or s.get("error_message") or s.get("blocked_reason") or ""
+            row = f"       {STATUS_ICON.get(status, '?')} {s.get('step', '?')} {s.get('name', '')}"
+            if note:
+                row += f"   {note}"
+            lines.append(row)
+
+    lines.append("-" * 60)
+    lines.append(
+        f"  Phases: {ph_done}/{len(ordered)} completed · "
+        f"Steps: {st_done}/{st_total} completed · {st_err} error · {st_blocked} blocked"
+    )
+    lines.append("=" * 60)
+    return "\n".join(lines)
+
+
 def main():
+    # Windows(cp949) 콘솔에서 한글 출력이 깨지거나 죽지 않도록 UTF-8 강제.
+    for _stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            _stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="Harness Step Executor")
-    parser.add_argument("phase_dir", help="Phase directory name (e.g. 0-mvp)")
+    parser.add_argument("phase_dir", nargs="?", help="Phase directory name (e.g. 0-mvp)")
     parser.add_argument("--push", action="store_true", help="Push branch after completion")
+    parser.add_argument("--status", action="store_true",
+                        help="전체 phase/step 현황을 출력하고 종료 (실행하지 않음)")
     args = parser.parse_args()
+
+    if args.status:
+        print(build_status_report(ROOT))
+        return
+
+    if not args.phase_dir:
+        parser.error("phase_dir 가 필요합니다 (또는 --status 로 현황만 조회)")
 
     StepExecutor(args.phase_dir, auto_push=args.push).run()
 
