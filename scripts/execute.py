@@ -487,6 +487,9 @@ def build_status_report(root: Path) -> str:
             elif status == "blocked":
                 st_blocked += 1
             note = s.get("summary") or s.get("error_message") or s.get("blocked_reason") or ""
+            note = " ".join(note.split())  # 개행·중복공백 접기 → 한 줄
+            if len(note) > 72:
+                note = note[:71] + "…"
             row = f"       {STATUS_ICON.get(status, '?')} {s.get('step', '?')} {s.get('name', '')}"
             if note:
                 row += f"   {note}"

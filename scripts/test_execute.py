@@ -581,7 +581,16 @@ class TestBuildStatusReport:
 
     def test_shows_step_summary(self, tmp_project, phase_dir, top_index):
         report = ex.build_status_report(tmp_project)
-        assert "핵심 로직 구현" in report  # completed step 의 summary 노출
+        assert "핵심 로직 구현" in report  # 짧은 summary 는 잘리지 않고 노출
+
+    def test_truncates_long_summary(self, tmp_project):
+        d = tmp_project / "phases" / "long"
+        d.mkdir()
+        idx = {"steps": [{"step": 0, "name": "big", "status": "completed", "summary": "가" * 200}]}
+        (d / "index.json").write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+        report = ex.build_status_report(tmp_project)
+        assert "…" in report
+        assert ("가" * 200) not in report
 
     def test_missing_task_index_is_noted_not_crash(self, tmp_project, top_index):
         # top-index 에 있으나 디렉토리/인덱스가 없는 task 도 죽지 않고 표기만 한다
